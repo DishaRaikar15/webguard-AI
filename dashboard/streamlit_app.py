@@ -6,33 +6,18 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-
-# ==================================================
-# 1. PROJECT CONFIGURATION
-# ==================================================
-
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from llm.root_cause_analysis import analyze_root_cause
+from rag.retrieve import retrieve_incidents
 
 
-DATA_PATH = PROJECT_ROOT / "data" / "parsed_logs.csv"
-
-INCIDENTS_PATH = (
-    PROJECT_ROOT / "data" / "sample_incidents.json"
-)
-
-ML_PREDICTIONS_PATH = (
-    PROJECT_ROOT / "data" / "final_ml_predictions.csv"
-)
-
-
-# ==================================================
-# 2. PAGE CONFIGURATION
-# ==================================================
+# --------------------------------------------------
+# PAGE CONFIGURATION
+# --------------------------------------------------
 
 st.set_page_config(
     page_title="WebGuard AI",
@@ -40,1043 +25,1029 @@ st.set_page_config(
     layout="wide"
 )
 
+DATA_PATH = PROJECT_ROOT / "data" / "parsed_logs.csv"
+ML_PATH = PROJECT_ROOT / "ML" / "outputs" / "final_ml_predictions.csv"
+INCIDENTS_PATH = PROJECT_ROOT / "data" / "sample_incidents.json"
 
-# ==================================================
-# 3. DATA LOADING FUNCTIONS
-# ==================================================
+
+# --------------------------------------------------
+# LOAD DATA
+# --------------------------------------------------
 
 @st.cache_data
 def load_logs():
-
     if not DATA_PATH.exists():
         return pd.DataFrame()
 
     data = pd.read_csv(DATA_PATH)
+    data.columns = [str(c).strip().lower() for c in data.columns]
 
-    timestamp_col = find_column(
-        data,
-        ["timestamp", "time", "datetime", "date"]
-    )
-
-    if timestamp_col:
-
-        data[timestamp_col] = pd.to_datetime(
-            data[timestamp_col],
+    if "timestamp" in data.columns:
+        data["timestamp"] = pd.to_datetime(
+            data["timestamp"],
             errors="coerce"
         )
 
-        data = data.dropna(
-            subset=[timestamp_col]
-        ).copy()
-
-        data["_timestamp"] = data[timestamp_col]
-
-        data["_minute"] = (
-            data["_timestamp"].dt.floor("min")
-        )
+    for col in ["status", "response_time"]:
+        if col in data.columns:
+            data[col] = pd.to_numeric(
+                data[col],
+                errors="coerce"
+            )
 
     return data
 
 
 @st.cache_data
-def load_ml_predictions():
-
-    if not ML_PREDICTIONS_PATH.exists():
+def load_predictions():
+    if not ML_PATH.exists():
         return pd.DataFrame()
 
-    data = pd.read_csv(
-        ML_PREDICTIONS_PATH
-    )
+    data = pd.read_csv(ML_PATH)
+    data.columns = [str(c).strip().lower() for c in data.columns]
 
-    required_columns = [
-        "timestamp",
-        "predicted_anomaly",
-        "anomaly_score"
-    ]
+    if "timestamp" in data.columns:
+        data["timestamp"] = pd.to_datetime(
+            data["timestamp"],
+            errors="coerce"
+        )
 
-    for column in required_columns:
-
-        if column not in data.columns:
-            return pd.DataFrame()
-
-    data["timestamp"] = pd.to_datetime(
-        data["timestamp"],
-        errors="coerce"
-    )
-
-    data["predicted_anomaly"] = pd.to_numeric(
-        data["predicted_anomaly"],
-        errors="coerce"
-    )
-
-    data["anomaly_score"] = pd.to_numeric(
-        data["anomaly_score"],
-        errors="coerce"
-    )
-
-    data = data.dropna(
-        subset=required_columns
-    ).copy()
-
-    data["predicted_anomaly"] = (
-        data["predicted_anomaly"].astype(int)
-    )
-
-    data["_minute"] = (
-        data["timestamp"].dt.floor("min")
-    )
+    for col in ["predicted_anomaly", "is_anomaly", "anomaly_score"]:
+        if col in data.columns:
+            data[col] = pd.to_numeric(
+                data[col],
+                errors="coerce"
+            )
 
     return data
 
 
 @st.cache_data
 def load_incidents():
-
     if not INCIDENTS_PATH.exists():
         return []
 
-    with open(
-        INCIDENTS_PATH,
-        "r",
-        encoding="utf-8"
-    ) as file:
+    with INCIDENTS_PATH.open("r", encoding="utf-8") as file:
+        data = json.load(file)
 
-        incidents = json.load(file)
+    if isinstance(data, dict):
+        return data.get("incidents", [])
 
-    if isinstance(incidents, dict):
-        incidents = incidents.get("incidents", [])
+    return data if isinstance(data, list) else []
 
-    if not isinstance(incidents, list):
+
+df = load_logs()
+ml_df = load_predictions()
+
+
+# --------------------------------------------------
+# PREPARE LOG EVIDENCE BY MINUTE
+# --------------------------------------------------
+
+def unique_values(series, limit=10):
+    if series is None:
         return []
 
-    return incidents
-
-
-# ==================================================
-# 4. HELPER FUNCTIONS
-# ==================================================
-
-def find_column(data, candidates):
-
-    if data.empty:
-        return None
-
-    normalized_columns = {
-        str(column).strip().lower(): column
-        for column in data.columns
-    }
-
-    for candidate in candidates:
-
-        if candidate.lower() in normalized_columns:
-            return normalized_columns[candidate.lower()]
-
-    return None
-
-
-def safe_numeric(data, column):
-
-    if not column:
-        return pd.Series(dtype="float64")
-
-    return pd.to_numeric(
-        data[column],
-        errors="coerce"
+    return (
+        series.dropna()
+        .astype(str)
+        .drop_duplicates()
+        .head(limit)
+        .tolist()
     )
 
 
-# ==================================================
-# 5. LOAD PROJECT DATA
-# ==================================================
+def build_minute_summary(logs):
 
-logs = load_logs()
+    if logs.empty or "timestamp" not in logs.columns:
+        return pd.DataFrame()
 
-ml_predictions = load_ml_predictions()
+    required = {"status", "response_time"}
 
-predicted_anomalies = pd.DataFrame()
+    if not required.issubset(logs.columns):
+        return pd.DataFrame()
 
-if not ml_predictions.empty:
+    working = logs.copy()
 
-    predicted_anomalies = ml_predictions[
-        ml_predictions["predicted_anomaly"] == 1
-    ].copy()
+    working["_minute"] = (
+        working["timestamp"].dt.floor("min")
+    )
+
+    working = working.dropna(subset=["_minute"])
+
+    summaries = []
+
+    for minute, group in working.groupby("_minute"):
+
+        statuses = pd.to_numeric(
+            group["status"],
+            errors="coerce"
+        )
+
+        response_times = pd.to_numeric(
+            group["response_time"],
+            errors="coerce"
+        )
+
+        status_distribution = (
+            statuses.dropna()
+            .astype(int)
+            .value_counts()
+            .sort_index()
+            .to_dict()
+        )
+
+        status_distribution = {
+            str(key): int(value)
+            for key, value in status_distribution.items()
+        }
+
+        summary = {
+            "_minute": minute,
+
+            "request_count": int(len(group)),
+
+            "server_error_count": int(
+                (statuses >= 500).sum()
+            ),
+
+            "avg_response_time": (
+                float(response_times.mean())
+                if response_times.notna().any()
+                else None
+            ),
+
+            "max_response_time": (
+                float(response_times.max())
+                if response_times.notna().any()
+                else None
+            ),
+
+            "status_distribution": status_distribution,
+
+            "endpoints": unique_values(
+                group["endpoint"]
+                if "endpoint" in group.columns
+                else None
+            ),
+
+            "methods": unique_values(
+                group["method"]
+                if "method" in group.columns
+                else None
+            ),
+
+            "source_ips": unique_values(
+                group["ip"]
+                if "ip" in group.columns
+                else None
+            )
+        }
+
+        summaries.append(summary)
+
+    return pd.DataFrame(summaries)
 
 
-# Identify log columns
+# --------------------------------------------------
+# CONNECT ML PREDICTIONS WITH WEBSITE LOGS
+# --------------------------------------------------
 
-timestamp_col = find_column(
-    logs,
-    ["timestamp", "time", "datetime", "date"]
-)
+def build_combined_data(logs, predictions):
 
-status_col = find_column(
-    logs,
-    [
-        "status_code",
-        "status",
-        "http_status",
-        "response_status",
-        "statuscode"
-    ]
-)
+    if logs.empty or predictions.empty:
+        return pd.DataFrame()
 
-response_col = find_column(
-    logs,
-    [
-        "response_time",
-        "response_time_ms",
-        "latency",
-        "duration",
-        "response_time_seconds"
-    ]
-)
-
-endpoint_col = find_column(
-    logs,
-    [
-        "endpoint",
-        "path",
-        "url",
-        "request_path",
-        "route"
-    ]
-)
-
-method_col = find_column(
-    logs,
-    [
-        "method",
-        "http_method",
-        "request_method"
-    ]
-)
-
-ip_col = find_column(
-    logs,
-    [
-        "source_ip",
-        "ip",
-        "ip_address",
-        "client_ip",
-        "remote_addr"
-    ]
-)
-
-
-# ==================================================
-# 6. CUSTOM DASHBOARD STYLING
-# ==================================================
-
-st.markdown(
-    """
-    <style>
-
-    .stApp {
-        background-color: #080f1e;
-        color: #ffffff;
+    required_columns = {
+        "timestamp",
+        "predicted_anomaly",
+        "anomaly_type",
+        "anomaly_score"
     }
 
-    [data-testid="stSidebar"] {
-        background-color: #111d35;
-    }
+    if not required_columns.issubset(predictions.columns):
+        return pd.DataFrame()
 
-    [data-testid="stSidebar"] * {
-        color: #ffffff;
-    }
+    if "timestamp" not in logs.columns:
+        return pd.DataFrame()
 
-    .main-title {
-        font-size: 36px;
-        font-weight: 800;
-        color: #ffffff;
-        margin-bottom: 5px;
-    }
+    log_summary = build_minute_summary(logs)
 
-    .subtitle {
-        color: #9fb3d1;
-        font-size: 15px;
-        margin-bottom: 25px;
-    }
+    if log_summary.empty:
+        return pd.DataFrame()
 
-    .welcome-card {
-        background: linear-gradient(
-            120deg,
-            #102c50,
-            #07529a
-        );
-        padding: 28px;
-        border-radius: 15px;
-        margin-bottom: 25px;
-        border: 1px solid #29466d;
-    }
+    ml_data = predictions.copy()
 
-    .welcome-card h2 {
-        color: white;
-        margin-bottom: 10px;
-    }
+    ml_data["_minute"] = (
+        ml_data["timestamp"].dt.floor("min")
+    )
 
-    .welcome-card p {
-        color: #d4e5ff;
-        font-size: 15px;
-    }
+    ml_data = ml_data.dropna(subset=["_minute"])
 
-    div[data-testid="stMetric"] {
-        background: linear-gradient(
-            135deg,
-            #142746,
-            #0c1930
-        );
-        border: 1px solid #29466d;
-        padding: 18px;
-        border-radius: 12px;
-    }
+    combined = ml_data.merge(
+        log_summary,
+        on="_minute",
+        how="left",
+        indicator=True
+    )
 
-    div[data-testid="stMetricLabel"] {
-        color: #a9c4e8;
-    }
+    combined["logs_matched"] = (
+        combined["_merge"] == "both"
+    )
 
-    div[data-testid="stMetricValue"] {
-        color: #ffffff;
-    }
+    combined.drop(columns=["_merge"], inplace=True)
 
-    h1, h2, h3 {
-        color: #ffffff;
-    }
-
-    .stDataFrame {
-        border: 1px solid #29466d;
-        border-radius: 10px;
-    }
-
-    </style>
-    """,
-    unsafe_allow_html=True
-)
+    return combined
 
 
-# ==================================================
-# 7. SIDEBAR NAVIGATION
-# ==================================================
+combined_df = build_combined_data(df, ml_df)
 
-st.sidebar.markdown(
-    """
-    <h1 style="color:#ffffff;">🛡️ WebGuard AI</h1>
-    <p style="color:#9fb3d1;">
-        Intelligent Website Monitoring
-    </p>
-    """,
-    unsafe_allow_html=True
-)
 
+# --------------------------------------------------
+# DASHBOARD STYLING
+# --------------------------------------------------
+
+st.markdown("""
+<style>
+
+.stApp {
+    background-color: #080f1e;
+    color: #e8f1ff;
+}
+
+[data-testid="stSidebar"] {
+    background-color: #111d35;
+}
+
+h1, h2, h3 {
+    color: #f0f6ff;
+}
+
+.metric-card {
+    background: linear-gradient(135deg, #142746, #0c1930);
+    border: 1px solid #29466d;
+    border-radius: 14px;
+    padding: 22px;
+    min-height: 125px;
+}
+
+.metric-label {
+    color: #a9c4e8;
+    font-size: 15px;
+}
+
+.metric-value {
+    color: #ffffff;
+    font-size: 32px;
+    font-weight: bold;
+    margin-top: 10px;
+}
+
+.activity-card {
+    background-color: #111e34;
+    border: 1px solid #29405f;
+    border-radius: 12px;
+    padding: 16px;
+    margin-bottom: 10px;
+}
+
+.welcome {
+    background: linear-gradient(100deg, #102c50, #07529a);
+    border: 1px solid #168bff;
+    border-radius: 12px;
+    padding: 20px;
+    margin-top: 20px;
+}
+
+</style>
+""", unsafe_allow_html=True)
+
+
+# --------------------------------------------------
+# SIDEBAR
+# --------------------------------------------------
+
+st.sidebar.markdown("# 🛡️ WebGuard AI")
+st.sidebar.caption("Website Failure Detection & RCA")
 st.sidebar.divider()
 
 section = st.sidebar.radio(
-    "Navigation",
+    "NAVIGATION",
     [
         "Overview",
         "Live Logs",
         "Anomaly Detection",
         "AI Root Cause Analysis",
         "Incident History"
-    ],
-    key="main_navigation"
+    ]
 )
 
 st.sidebar.divider()
 
-st.sidebar.caption(
-    "ML-Powered Website Anomaly Detection"
-)
+if not df.empty:
+    st.sidebar.success("🟢 Website Logs Loaded")
+else:
+    st.sidebar.warning("⚠️ Website Logs Not Found")
 
-st.sidebar.caption(
-    "AI-Assisted Root Cause Analysis"
-)
+if not ml_df.empty:
+    st.sidebar.success("🟢 ML Predictions Loaded")
+else:
+    st.sidebar.warning("⚠️ ML Predictions Not Found")
+
+if not combined_df.empty:
+    st.sidebar.info(
+        f"Matched minutes: {int(combined_df['logs_matched'].sum())}"
+        f" / {len(combined_df)}"
+    )
 
 
-# ==================================================
-# 8. OVERVIEW
-# ==================================================
+# --------------------------------------------------
+# SHARED ANOMALY DATA
+# --------------------------------------------------
+
+if not combined_df.empty:
+
+    anomaly_df = combined_df[
+        combined_df["predicted_anomaly"] == 1
+    ].copy()
+
+    anomaly_df = anomaly_df.sort_values(
+        "anomaly_score",
+        ascending=False
+    )
+
+else:
+    anomaly_df = pd.DataFrame()
+
+
+def get_display_columns(data):
+
+    columns = [
+        "timestamp",
+        "anomaly_type",
+        "anomaly_score",
+        "predicted_anomaly",
+        "request_count",
+        "server_error_count",
+        "avg_response_time",
+        "max_response_time",
+        "endpoints"
+    ]
+
+    return [col for col in columns if col in data.columns]
+
+
+def select_anomaly(data):
+
+    if data.empty:
+        return None
+
+    options = list(range(len(data)))
+
+    selected = st.selectbox(
+        "Select an ML-detected anomaly",
+        options,
+        format_func=lambda i: (
+            f"{data.iloc[i]['timestamp']} | "
+            f"{data.iloc[i]['anomaly_type']} | "
+            f"Score: {data.iloc[i]['anomaly_score']:.5f}"
+        )
+    )
+
+    return data.iloc[selected]
+
+
+def prepare_anomaly_context(selected):
+
+    return {
+        "timestamp": str(selected["timestamp"]),
+
+        "predicted_anomaly": int(
+            selected["predicted_anomaly"]
+        ),
+
+        "anomaly_type": str(
+            selected["anomaly_type"]
+        ),
+
+        "anomaly_score": float(
+            selected["anomaly_score"]
+        ),
+
+        "request_count": int(
+            selected["request_count"]
+        ) if pd.notna(selected["request_count"]) else 0,
+
+        "server_error_count": int(
+            selected["server_error_count"]
+        ) if pd.notna(selected["server_error_count"]) else 0,
+
+        "average_response_time": selected["avg_response_time"],
+
+        "maximum_response_time": selected["max_response_time"],
+
+        "status_distribution": selected["status_distribution"],
+
+        "affected_endpoints": selected["endpoints"],
+
+        "http_methods": selected["methods"],
+
+        "source_ips": selected["source_ips"]
+    }
+
+
+# --------------------------------------------------
+# OVERVIEW
+# --------------------------------------------------
 
 if section == "Overview":
 
-    st.markdown(
-        '<div class="main-title">Dashboard Overview</div>',
-        unsafe_allow_html=True
+    st.title("🛡️ WebGuard AI")
+
+    st.caption(
+        "AI-Based Website Failure Detection and Root Cause Analysis"
     )
 
-    st.markdown(
-        '<div class="subtitle">'
-        'Monitor website activity, performance and anomalies.'
-        '</div>',
-        unsafe_allow_html=True
-    )
+    st.divider()
 
-    st.markdown(
-        """
-        <div class="welcome-card">
-            <h2>Welcome to WebGuard AI 🛡️</h2>
-            <p>
-                An intelligent website monitoring platform that
-                combines Machine Learning anomaly detection with
-                Large Language Model-based root cause analysis.
-            </p>
-        </div>
-        """,
-        unsafe_allow_html=True
-    )
+    if df.empty:
 
-    if logs.empty:
-
-        st.warning(
-            "Website log data is unavailable. "
-            "Check data/parsed_logs.csv."
-        )
+        st.error("Could not load data/parsed_logs.csv.")
 
     else:
 
-        total_requests = len(logs)
+        total_requests = len(df)
 
-        if status_col:
-
-            status_values = safe_numeric(
-                logs,
-                status_col
-            )
-
-            server_errors = int(
-                (status_values >= 500).sum()
-            )
-
-        else:
-
-            server_errors = 0
-
-        if response_col:
-
-            response_values = safe_numeric(
-                logs,
-                response_col
-            ).dropna()
-
-            average_response = (
-                float(response_values.mean())
-                if not response_values.empty
-                else 0
-            )
-
-        else:
-
-            average_response = 0
-
-        detected_anomalies = len(
-            predicted_anomalies
+        server_errors = (
+            int((df["status"] >= 500).sum())
+            if "status" in df.columns
+            else 0
         )
 
-        col1, col2, col3, col4 = st.columns(4)
+        avg_response = (
+            df["response_time"].mean()
+            if "response_time" in df.columns
+            else None
+        )
 
-        with col1:
+        total_anomalies = len(anomaly_df)
 
-            st.metric(
-                "Total Requests",
-                f"{total_requests:,}"
+        c1, c2, c3, c4 = st.columns(4)
+
+        with c1:
+
+            st.markdown(
+                f'<div class="metric-card">'
+                f'<div class="metric-label">🌐 Total Requests</div>'
+                f'<div class="metric-value">{total_requests:,}</div>'
+                f'</div>',
+                unsafe_allow_html=True
             )
 
-        with col2:
+        with c2:
 
-            st.metric(
-                "HTTP 5xx Errors",
-                f"{server_errors:,}"
+            st.markdown(
+                f'<div class="metric-card">'
+                f'<div class="metric-label">🔴 HTTP 5xx Errors</div>'
+                f'<div class="metric-value">{server_errors:,}</div>'
+                f'</div>',
+                unsafe_allow_html=True
             )
 
-        with col3:
+        with c3:
 
-            st.metric(
-                "Average Response Time",
-                f"{average_response:.4f}"
+            response_text = (
+                f"{avg_response:.3f} sec"
+                if pd.notna(avg_response)
+                else "N/A"
             )
 
-        with col4:
-
-            st.metric(
-                "Detected Anomalies",
-                f"{detected_anomalies:,}"
+            st.markdown(
+                f'<div class="metric-card">'
+                f'<div class="metric-label">⏱️ Avg Response Time</div>'
+                f'<div class="metric-value">{response_text}</div>'
+                f'</div>',
+                unsafe_allow_html=True
             )
 
-        st.divider()
+        with c4:
 
-        # Traffic overview
-
-        st.subheader("📈 Website Traffic Overview")
-
-        if "_minute" in logs.columns:
-
-            traffic = (
-                logs.groupby("_minute")
-                .size()
-                .rename("Requests")
+            st.markdown(
+                f'<div class="metric-card">'
+                f'<div class="metric-label">⚠️ ML Anomalies</div>'
+                f'<div class="metric-value">{total_anomalies}</div>'
+                f'</div>',
+                unsafe_allow_html=True
             )
 
-            if not traffic.empty:
+        chart_col, activity_col = st.columns([1.8, 1])
 
-                st.line_chart(
-                    traffic,
-                    use_container_width=True
+        with chart_col:
+
+            st.subheader("📊 Website Traffic")
+
+            if "timestamp" in df.columns:
+
+                traffic = (
+                    df.dropna(subset=["timestamp"])
+                    .set_index("timestamp")
                 )
 
-            else:
+                if not traffic.empty:
 
-                st.info(
-                    "Traffic data is unavailable."
+                    st.line_chart(
+                        traffic.resample("1min")
+                        .size()
+                        .rename("Requests")
+                    )
+
+                else:
+                    st.info("No valid timestamps found.")
+
+        with activity_col:
+
+            st.subheader("⚡ Recent Activity")
+
+            for _, log in df.tail(5).iloc[::-1].iterrows():
+
+                status = log.get("status", "Unknown")
+
+                endpoint = log.get(
+                    "endpoint",
+                    "Website request"
                 )
 
-        # Recent activity
+                icon = (
+                    "🔴"
+                    if pd.notna(status) and status >= 500
+                    else "🟢"
+                )
 
-        st.subheader("🕒 Recent Website Activity")
+                st.markdown(
+                    f'<div class="activity-card">'
+                    f'{icon} <b>HTTP {status}</b><br>{endpoint}'
+                    f'</div>',
+                    unsafe_allow_html=True
+                )
 
-        st.dataframe(
-            logs.tail(10).iloc[::-1],
-            use_container_width=True
+        st.markdown(
+            '<div class="welcome">'
+            '<h3>💡 Welcome to WebGuard AI!</h3>'
+            'Monitor website behaviour, detect anomalies using '
+            'machine learning, and investigate failures with '
+            'RAG-powered AI root cause analysis.'
+            '</div>',
+            unsafe_allow_html=True
         )
 
-    if ml_predictions.empty:
 
-        st.info(
-            "ML prediction file is unavailable. "
-            "Check data/final_ml_predictions.csv."
-        )
-
-
-# ==================================================
-# 9. LIVE LOGS
-# ==================================================
+# --------------------------------------------------
+# LIVE LOGS
+# --------------------------------------------------
 
 elif section == "Live Logs":
 
     st.title("📋 Live Website Logs")
 
-    st.write(
-        "Explore the parsed website request logs."
-    )
+    if df.empty:
 
-    if logs.empty:
-
-        st.warning(
-            "No website logs are available."
-        )
+        st.error("Log data not found.")
 
     else:
 
-        col1, col2 = st.columns(2)
+        st.write(f"Total records: **{len(df):,}**")
 
-        with col1:
+        display_df = df.copy()
 
-            st.metric(
-                "Total Log Records",
-                len(logs)
-            )
+        if "endpoint" in df.columns:
 
-        with col2:
-
-            if endpoint_col:
-
-                unique_endpoints = (
-                    logs[endpoint_col]
-                    .nunique()
+            endpoints = (
+                ["All"]
+                + sorted(
+                    df["endpoint"]
+                    .dropna()
+                    .astype(str)
+                    .unique()
+                    .tolist()
                 )
-
-            else:
-
-                unique_endpoints = 0
-
-            st.metric(
-                "Unique Endpoints",
-                unique_endpoints
             )
 
-        st.divider()
-
-        # Endpoint filtering
-
-        if endpoint_col:
-
-            endpoint_options = sorted(
-                logs[endpoint_col]
-                .dropna()
-                .astype(str)
-                .unique()
-                .tolist()
+            chosen = st.selectbox(
+                "Filter by endpoint",
+                endpoints
             )
 
-            selected_endpoint = st.selectbox(
-                "Filter by Endpoint",
-                ["All Endpoints"] + endpoint_options
-            )
+            if chosen != "All":
 
-            if selected_endpoint != "All Endpoints":
-
-                filtered_logs = logs[
-                    logs[endpoint_col].astype(str)
-                    == selected_endpoint
+                display_df = display_df[
+                    display_df["endpoint"].astype(str) == chosen
                 ]
 
-            else:
-
-                filtered_logs = logs.copy()
-
-        else:
-
-            filtered_logs = logs.copy()
-
-        st.subheader("Website Request Records")
-
-        st.write(
-            f"Showing {min(len(filtered_logs), 100)} "
-            f"of {len(filtered_logs)} records."
-        )
-
         st.dataframe(
-            filtered_logs.tail(100).iloc[::-1],
-            use_container_width=True
+            display_df.tail(100),
+            use_container_width=True,
+            hide_index=True
         )
 
 
-# ==================================================
-# 10. ANOMALY DETECTION
-# ==================================================
+# --------------------------------------------------
+# ANOMALY DETECTION - MEMBER 2 ML OUTPUT
+# --------------------------------------------------
 
 elif section == "Anomaly Detection":
 
-    st.title("🚨 ML-Based Anomaly Detection")
+    st.title("⚠️ Anomaly Detection")
 
-    st.write(
-        "Anomalies detected by the trained Isolation Forest model."
+    st.caption(
+        "Actual Isolation Forest predictions from Member 2"
     )
 
-    if ml_predictions.empty:
+    if combined_df.empty:
 
-        st.warning(
-            "ML prediction data is unavailable. "
-            "Check data/final_ml_predictions.csv."
+        st.error(
+            "Could not combine website logs and ML predictions. "
+            "Check both CSV files and their columns."
         )
 
     else:
 
-        total_predictions = len(ml_predictions)
+        total_predictions = len(combined_df)
 
-        total_anomalies = len(
-            predicted_anomalies
+        total_anomalies = len(anomaly_df)
+
+        normal_records = (
+            combined_df["predicted_anomaly"] == 0
+        ).sum()
+
+        c1, c2, c3 = st.columns(3)
+
+        c1.metric(
+            "Total ML Predictions",
+            total_predictions
         )
 
-        normal_predictions = (
-            total_predictions - total_anomalies
+        c2.metric(
+            "Detected Anomalies",
+            total_anomalies
         )
 
-        col1, col2, col3 = st.columns(3)
+        c3.metric(
+            "Normal Records",
+            int(normal_records)
+        )
 
-        with col1:
+        st.divider()
 
-            st.metric(
-                "Total Predictions",
-                total_predictions
+        st.subheader("Detected Anomalies")
+
+        if anomaly_df.empty:
+
+            st.success("No anomalies detected by the ML model.")
+
+        else:
+
+            anomaly_types = (
+                ["All"]
+                + sorted(
+                    anomaly_df["anomaly_type"]
+                    .dropna()
+                    .astype(str)
+                    .unique()
+                    .tolist()
+                )
             )
 
-        with col2:
-
-            st.metric(
-                "Detected Anomalies",
-                total_anomalies
+            selected_type = st.selectbox(
+                "Filter by anomaly type",
+                anomaly_types
             )
 
-        with col3:
+            display_anomalies = anomaly_df.copy()
 
-            st.metric(
-                "Normal Predictions",
-                normal_predictions
+            if selected_type != "All":
+
+                display_anomalies = display_anomalies[
+                    display_anomalies["anomaly_type"].astype(str)
+                    == selected_type
+                ]
+
+            st.write(
+                f"Showing **{len(display_anomalies)}** "
+                "ML-detected anomalies."
+            )
+
+            st.dataframe(
+                display_anomalies[get_display_columns(display_anomalies)],
+                use_container_width=True,
+                hide_index=True
             )
 
         st.divider()
 
-        st.subheader("ML Prediction Results")
+        st.subheader("Anomaly Type Distribution")
 
-        st.dataframe(
-            ml_predictions,
-            use_container_width=True
-        )
+        if not anomaly_df.empty:
 
-        st.subheader("🚨 Detected Anomalies")
-
-        if predicted_anomalies.empty:
-
-            st.success(
-                "The ML model did not detect any anomalies."
+            type_counts = (
+                anomaly_df["anomaly_type"]
+                .value_counts()
             )
 
-        else:
-
-            anomaly_display = predicted_anomalies[
-                [
-                    "timestamp",
-                    "predicted_anomaly",
-                    "anomaly_score"
-                ]
-            ].copy()
-
-            anomaly_display = anomaly_display.sort_values(
-                "timestamp",
-                ascending=False
-            )
-
-            st.dataframe(
-                anomaly_display,
-                use_container_width=True
-            )
-
-            st.info(
-                "A higher anomaly score represents a stronger "
-                "anomaly signal under this model's scoring convention."
-            )
+            st.bar_chart(type_counts)
 
 
-# ==================================================
-# 11. AI ROOT CAUSE ANALYSIS
-# ==================================================
+# --------------------------------------------------
+# AI ROOT CAUSE ANALYSIS WITH RAG + LLM
+# --------------------------------------------------
 
 elif section == "AI Root Cause Analysis":
 
-    st.title("🤖 AI Root Cause Analysis")
+    st.title("🧠 AI Root Cause Analysis")
 
-    st.write(
-        "Investigate ML-detected website anomalies using "
-        "log evidence and AI-powered analysis."
+    st.caption(
+        "Isolation Forest + ChromaDB RAG + Llama 3.2 1B using Ollama"
     )
 
-    if ml_predictions.empty:
+    if combined_df.empty:
 
-        st.warning(
-            "ML prediction data is unavailable. "
-            "Check data/final_ml_predictions.csv."
+        st.error(
+            "Website logs or ML predictions are unavailable."
         )
 
-    elif predicted_anomalies.empty:
+    elif anomaly_df.empty:
 
         st.success(
-            "No anomalies were detected by the ML model."
+            "The ML model has not detected any anomalies."
         )
 
     else:
 
-        st.subheader("Select an Anomaly")
-
-        selected_prediction = st.selectbox(
-            "Choose an anomaly to investigate",
-
-            predicted_anomalies.to_dict("records"),
-
-            format_func=lambda row: (
-                f"{row['timestamp']} | "
-                f"Anomaly Score: "
-                f"{row['anomaly_score']:.4f}"
-            )
+        st.write(
+            f"Select one of the **{len(anomaly_df)}** "
+            "anomalies detected by Member 2's ML model."
         )
 
-        selected_minute = pd.to_datetime(
-            selected_prediction["timestamp"]
-        ).floor("min")
+        selected = select_anomaly(anomaly_df)
 
-        if "_minute" in logs.columns:
+        if selected is not None:
 
-            matching_logs = logs[
-                logs["_minute"] == selected_minute
-            ].copy()
+            anomaly = prepare_anomaly_context(selected)
 
-        else:
+            st.divider()
 
-            matching_logs = pd.DataFrame()
+            st.subheader("Selected Anomaly Details")
 
-        # ------------------------------------------
-        # DISPLAY SELECTED ANOMALY
-        # ------------------------------------------
+            c1, c2, c3 = st.columns(3)
 
-        st.divider()
-
-        col1, col2, col3 = st.columns(3)
-
-        with col1:
-
-            st.metric(
-                "Predicted Anomaly",
-                int(
-                    selected_prediction["predicted_anomaly"]
-                )
+            c1.metric(
+                "Anomaly Type",
+                anomaly["anomaly_type"]
             )
 
-        with col2:
-
-            st.metric(
+            c2.metric(
                 "Anomaly Score",
-                f"{selected_prediction['anomaly_score']:.4f}"
+                f"{anomaly['anomaly_score']:.5f}"
             )
 
-        with col3:
-
-            st.metric(
-                "Matching Requests",
-                len(matching_logs)
+            c3.metric(
+                "Prediction",
+                "Anomaly"
             )
 
-        st.info(
-            "The anomaly score measures the strength of the "
-            "ML anomaly signal. It is not the probability "
-            "of a particular root cause."
-        )
+            c1, c2, c3 = st.columns(3)
 
-        # ------------------------------------------
-        # MATCHING WEBSITE LOGS
-        # ------------------------------------------
-
-        st.subheader("📋 Corresponding Website Logs")
-
-        if matching_logs.empty:
-
-            st.warning(
-                "No parsed logs match this anomaly window."
+            c1.metric(
+                "Requests in Minute",
+                anomaly["request_count"]
             )
 
-        else:
+            c2.metric(
+                "HTTP 5xx Errors",
+                anomaly["server_error_count"]
+            )
+
+            avg_time = anomaly["average_response_time"]
+
+            c3.metric(
+                "Average Response Time",
+                f"{avg_time:.3f} sec"
+                if avg_time is not None and pd.notna(avg_time)
+                else "N/A"
+            )
+
+            st.write("**Timestamp:**", anomaly["timestamp"])
+
+            st.write(
+                "**Affected Endpoints:**",
+                ", ".join(anomaly["affected_endpoints"])
+                if anomaly["affected_endpoints"]
+                else "Not available"
+            )
+
+            st.write(
+                "**HTTP Methods:**",
+                ", ".join(anomaly["http_methods"])
+                if anomaly["http_methods"]
+                else "Not available"
+            )
+
+            st.write(
+                "**HTTP Status Distribution:**",
+                anomaly["status_distribution"]
+            )
+
+            st.write(
+                "**Source IPs:**",
+                ", ".join(anomaly["source_ips"])
+                if anomaly["source_ips"]
+                else "Not available"
+            )
+
+            # Show the actual website logs for this minute.
+
+            st.subheader("Website Log Evidence")
+
+            selected_minute = selected["_minute"]
+
+            minute_logs = df[
+                df["timestamp"].dt.floor("min") == selected_minute
+            ]
 
             st.dataframe(
-                matching_logs,
-                use_container_width=True
+                minute_logs,
+                use_container_width=True,
+                hide_index=True
             )
 
-        # ------------------------------------------
-        # BUILD ANOMALY EVIDENCE
-        # ------------------------------------------
+            st.divider()
 
-        anomaly = {
-
-            "timestamp": str(
-                selected_prediction["timestamp"]
-            ),
-
-            "predicted_anomaly": int(
-                selected_prediction["predicted_anomaly"]
-            ),
-
-            "anomaly_score": float(
-                selected_prediction["anomaly_score"]
-            ),
-
-            "request_count": int(
-                len(matching_logs)
-            )
-        }
-
-        if not matching_logs.empty:
-
-            # --------------------------------------
-            # HTTP STATUS ANALYSIS
-            # --------------------------------------
-
-            if status_col:
-
-                status_values = safe_numeric(
-                    matching_logs,
-                    status_col
-                )
-
-                status_counts = (
-                    status_values
-                    .dropna()
-                    .value_counts()
-                    .to_dict()
-                )
-
-                anomaly["status_distribution"] = {
-
-                    str(int(key)): int(value)
-
-                    for key, value in status_counts.items()
-                }
-
-                # Isolate actual HTTP 5xx requests
-
-                server_error_logs = matching_logs.loc[
-                    status_values >= 500
-                ].copy()
-
-                anomaly["http_5xx_count"] = int(
-                    len(server_error_logs)
-                )
-
-                # ----------------------------------
-                # ENDPOINT ANALYSIS
-                # ----------------------------------
-
-                if endpoint_col:
-
-                    anomaly["endpoints"] = (
-                        matching_logs[endpoint_col]
-                        .dropna()
-                        .astype(str)
-                        .unique()
-                        .tolist()
-                    )
-
-                    anomaly["http_5xx_endpoints"] = (
-                        server_error_logs[endpoint_col]
-                        .dropna()
-                        .astype(str)
-                        .unique()
-                        .tolist()
-                    )
-
-                # ----------------------------------
-                # HTTP METHOD ANALYSIS
-                # ----------------------------------
-
-                if method_col:
-
-                    anomaly["methods"] = (
-                        matching_logs[method_col]
-                        .dropna()
-                        .astype(str)
-                        .unique()
-                        .tolist()
-                    )
-
-                    anomaly["http_5xx_methods"] = (
-                        server_error_logs[method_col]
-                        .dropna()
-                        .astype(str)
-                        .unique()
-                        .tolist()
-                    )
-
-                # ----------------------------------
-                # SOURCE IP ANALYSIS
-                # ----------------------------------
-
-                if ip_col:
-
-                    anomaly["source_ips"] = (
-                        matching_logs[ip_col]
-                        .dropna()
-                        .astype(str)
-                        .unique()
-                        .tolist()
-                    )
-
-                    anomaly["http_5xx_source_ips"] = (
-                        server_error_logs[ip_col]
-                        .dropna()
-                        .astype(str)
-                        .unique()
-                        .tolist()
-                    )
-
-            # --------------------------------------
-            # RESPONSE TIME ANALYSIS
-            # --------------------------------------
-
-            if response_col:
-
-                valid_responses = safe_numeric(
-                    matching_logs,
-                    response_col
-                ).dropna()
-
-                anomaly["average_response_time"] = (
-
-                    float(valid_responses.mean())
-
-                    if not valid_responses.empty
-
-                    else None
-                )
-
-                anomaly["maximum_response_time"] = (
-
-                    float(valid_responses.max())
-
-                    if not valid_responses.empty
-
-                    else None
-                )
-
-        # ------------------------------------------
-        # AI ROOT CAUSE ANALYSIS
-        # ------------------------------------------
-
-        st.divider()
-
-        st.subheader("🧠 AI Investigation")
-
-        try:
-
-            incidents = load_incidents()
-
-            with st.spinner(
-                "Llama 3.2 is analyzing the selected anomaly..."
+            if st.button(
+                "🔍 Analyze Selected Anomaly",
+                type="primary"
             ):
 
-                result = analyze_root_cause(
-                    anomaly,
-                    incidents
+                # Build RAG search query from observed evidence.
+
+                rag_query = (
+                    f"Website anomaly of type {anomaly['anomaly_type']}. "
+                    f"Timestamp: {anomaly['timestamp']}. "
+                    f"Request count: {anomaly['request_count']}. "
+                    f"HTTP 5xx error count: "
+                    f"{anomaly['server_error_count']}. "
+                    f"Average response time: "
+                    f"{anomaly['average_response_time']}. "
+                    f"Maximum response time: "
+                    f"{anomaly['maximum_response_time']}. "
+                    f"Status distribution: "
+                    f"{anomaly['status_distribution']}. "
+                    f"Affected endpoints: "
+                    f"{anomaly['affected_endpoints']}."
                 )
 
-            st.success(
-                "AI analysis completed."
-            )
+                related_incidents = []
 
-            st.subheader("🎯 Probable Root Cause")
+                try:
 
-            st.write(
-                result["probable_root_cause"]
-            )
+                    # STEP 1: RAG RETRIEVAL
 
-            st.subheader("📖 Explanation")
+                    with st.spinner(
+                        "Searching historical incidents using RAG..."
+                    ):
 
-            st.write(
-                result["explanation"]
-            )
+                        related_incidents = retrieve_incidents(
+                            rag_query,
+                            top_k=3
+                        )
 
-            st.subheader("🔎 Supporting Evidence")
+                    st.subheader(
+                        "📚 Retrieved Historical Incidents"
+                    )
 
-            for item in result["supporting_evidence"]:
+                    if related_incidents:
 
-                st.write(f"• {item}")
+                        st.success(
+                            f"Retrieved {len(related_incidents)} "
+                            "similar historical incidents."
+                        )
 
-            st.subheader("🛠️ Recommended Actions")
+                        for incident in related_incidents:
 
-            for item in result["recommended_actions"]:
+                            incident_id = incident.get(
+                                "incident_id",
+                                "Unknown incident"
+                            )
 
-                st.write(f"• {item}")
+                            distance = incident.get(
+                                "similarity_distance"
+                            )
 
-        except json.JSONDecodeError as exc:
+                            with st.expander(
+                                f"📄 {incident_id}"
+                            ):
 
-            st.error(
-                f"Incident history is not valid JSON: {exc}"
-            )
+                                st.write(
+                                    "**Source:**",
+                                    incident.get("source", "Unknown")
+                                )
 
-        except Exception as exc:
+                                if distance is not None:
 
-            st.error(
-                f"Analysis failed: {exc}"
-            )
+                                    st.write(
+                                        "**Similarity Distance:**",
+                                        round(distance, 4)
+                                    )
+
+                                st.text(
+                                    incident.get(
+                                        "historical_incident",
+                                        "No incident details available."
+                                    )
+                                )
+
+                    else:
+
+                        st.warning(
+                            "No historical incidents retrieved. "
+                            "The LLM will analyze the current anomaly "
+                            "without historical context."
+                        )
+
+                    # STEP 2: LLM ANALYSIS
+
+                    with st.spinner(
+                        "Llama 3.2 is analyzing the anomaly "
+                        "and historical incidents..."
+                    ):
+
+                        result = analyze_root_cause(
+                            anomaly,
+                            related_incidents
+                        )
+
+                    st.divider()
+
+                    st.subheader("🎯 Probable Root Cause")
+
+                    st.write(
+                        result.get(
+                            "probable_root_cause",
+                            "No root cause returned."
+                        )
+                    )
+
+                    st.subheader("📖 Explanation")
+
+                    st.write(
+                        result.get(
+                            "explanation",
+                            "No explanation returned."
+                        )
+                    )
+
+                    st.subheader("🔎 Supporting Evidence")
+
+                    evidence = result.get(
+                        "supporting_evidence",
+                        []
+                    )
+
+                    if evidence:
+
+                        for item in evidence:
+                            st.write(f"• {item}")
+
+                    else:
+                        st.info("No supporting evidence returned.")
+
+                    st.subheader("🛠️ Recommended Actions")
+
+                    actions = result.get(
+                        "recommended_actions",
+                        []
+                    )
+
+                    if actions:
+
+                        for item in actions:
+                            st.write(f"• {item}")
+
+                    else:
+                        st.info("No recommended actions returned.")
+
+                except Exception as exc:
+
+                    st.error(
+                        f"Analysis failed: {exc}"
+                    )
 
 
-# ==================================================
-# 12. INCIDENT HISTORY
-# ==================================================
+# --------------------------------------------------
+# INCIDENT HISTORY
+# --------------------------------------------------
 
 elif section == "Incident History":
 
     st.title("🕒 Incident History")
-
-    st.write(
-        "Explore historical website incidents, their causes "
-        "and previously implemented solutions."
-    )
 
     try:
 
@@ -1085,17 +1056,14 @@ elif section == "Incident History":
         if not incidents:
 
             st.info(
-                "No historical incidents are available."
+                "No sample historical incidents are available."
             )
 
         else:
 
             st.write(
-                f"Loaded **{len(incidents)}** "
-                f"sample historical incidents."
+                f"Loaded **{len(incidents)}** sample historical incidents."
             )
-
-            st.divider()
 
             for number, incident in enumerate(
                 incidents,
@@ -1113,22 +1081,17 @@ elif section == "Incident History":
 
                     st.write(
                         "**Cause:**",
-                        incident.get(
-                            "cause",
-                            "Not specified"
-                        )
+                        incident.get("cause", "Not specified")
                     )
 
                     st.write(
                         "**Solution:**",
-                        incident.get(
-                            "solution",
-                            "Not specified"
-                        )
+                        incident.get("solution", "Not specified")
                     )
 
-    except Exception as exc:
+    except json.JSONDecodeError as exc:
 
         st.error(
-            f"Could not load incident history: {exc}"
+            f"Incident history file is invalid JSON: {exc}"
         )
+
